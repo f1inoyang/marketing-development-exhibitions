@@ -157,7 +157,8 @@ class Fetcher:
                     url = urljoin(url, target)
                     continue
                 # QUBE publishes its complete programme in larger Wix pages.
-                limit = 4 * 1024 * 1024 if parsed.hostname == "www.qubevents.com" else MAX_BYTES
+                large_directory = parsed.hostname == "nrfbigshow.nrf.com" and parsed.path == "/exhibitors"
+                limit = 4 * 1024 * 1024 if parsed.hostname == "www.qubevents.com" or large_directory else MAX_BYTES
                 body = response.read(limit + 1)
                 if len(body) > limit:
                     raise ValueError(f"Response exceeds the {limit // (1024 * 1024)} MiB collection limit")

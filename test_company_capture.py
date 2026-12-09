@@ -215,5 +215,26 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(old["companyMatches"],[{"name":"old"}])
 
 
+class NRFDirectoryTests(unittest.TestCase):
+    def test_edition_exhibitor_and_booth_status(self):
+        import json
+        def page(rows, year="2027"):
+            payload = json.dumps({"exhibitors": rows})
+            parts = (payload[:20], payload[20:])
+            return (f"<title>Exhibitors | NRF {year}: Retail&#x27;s Big Show</title>"
+                    + "".join("<script>self.__next_f.push("+json.dumps([1, x])+")</script>" for x in parts))
+        def item(name, status, booths):
+            return {"name": name, "cancelled": status, "booths": booths}
+        active = {"cancelled": 0, "boothNumber": "4149"}
+        page2027 = page([item("HID", "0", [active]), item("No booth", "0", None),
+                         item("Cancelled", "1", [active]), item("Withdrawn stand", "0",
+                         [dict(active, cancelled=1)]), item("Unassigned", "0",
+                         [dict(active, boothNumber="")])])
+        self.assertEqual(cap.nrf_exhibitor_names(page2027, "2027"), ["HID"])
+        self.assertIsNone(cap.nrf_exhibitor_names(page2027, "2026"))
+        self.assertIsNone(cap.nrf_exhibitor_names(page([{}]), "2027"))
+        self.assertIsNone(cap.nrf_exhibitor_names(page2027.split("<script>")[0], "2027"))
+
+
 if __name__ == "__main__":
     unittest.main()

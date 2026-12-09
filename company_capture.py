@@ -496,7 +496,42 @@ def embedded_world_exhibitor(body, url, year):
     return ""
 
 
+def nrf_exhibitor_names(body, year):
+    """Read the organiser's edition-specific directory and skip cancelled booths."""
+    from html import unescape
+    title = re.search(r"<title[^>]*>([^<]+)</title>", body, re.I)
+    if not title or unescape(title[1]).strip() != f"Exhibitors | NRF {year}: Retail's Big Show":
+        return None
+    chunks = []
+    for match in re.finditer(r"<script[^>]*>\s*self\.__next_f\.push\((.*?)\)\s*;?\s*</script>", body, re.S):
+        try:
+            chunk = json.loads(match[1])
+        except ValueError:
+            continue
+        if isinstance(chunk, list) and len(chunk) == 2 and chunk[0] == 1 and isinstance(chunk[1], str):
+            chunks.append(chunk[1])
+    payload = "".join(chunks)
+    for start in re.finditer(r'"exhibitors"\s*:\s*(?=\[)', payload):
+        try:
+            rows, _ = json.JSONDecoder().raw_decode(payload, start.end())
+        except ValueError:
+            continue
+        if not rows or not all(isinstance(r, dict) and isinstance(r.get("name"), str)
+                               and "booths" in r and isinstance(r["booths"], (list, type(None)))
+                               and "cancelled" in r for r in rows):
+            continue
+        return [r["name"] for r in rows if str(r["cancelled"]) == "0" and any(
+            isinstance(b, dict) and str(b.get("cancelled")) == "0" and b.get("boothNumber")
+            for b in (r["booths"] or []))]
+    return None
+
+
 def extract_matches(body, url, event, lookup, checked_at, aliases=(), expected_roles=(), from_dated_link=False):
+    if event.get("id") == "dec09-nrf" and url == "https://nrfbigshow.nrf.com/exhibitors":
+        names = nrf_exhibitor_names(body, event["startDate"][:4])
+        if names is None:
+            return [], [], False
+        return published_exhibitor_rows(names, lookup, url, checked_at), [], True
     d = Directory(body)
     year = event["startDate"][:4]
     dated = page_identity(d,url,event,aliases,from_dated_link,body)

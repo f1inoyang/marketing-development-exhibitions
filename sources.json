@@ -952,14 +952,15 @@
       "id": "source-v-anga-com-2027",
       "name": "德国宽带媒体与连接展",
       "nameEn": "ANGA COM 2027",
-      "url": "https://angacom.de/startseite",
+      "url": "https://angacom.de/en/press/press-releases/detail/anga-com-2026-ends-with-20000-participants-next-show-date-1-3-june-2027",
       "region": "europe",
       "topics": [
         "telecom"
       ],
       "official": true,
       "enabled": true,
-      "reviewedAt": "2026-11-05"
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
     },
     {
       "id": "source-v-empack-hamburg-2027",
@@ -1209,15 +1210,14 @@
       "id": "source-nov13-gulf-print-pack",
       "name": "海湾印刷与包装展",
       "nameEn": "Gulf Print & Pack 2027",
-      "url": "https://floorplan.live/data/api/events/3556/views/9/pdf-external",
+      "url": "https://www.loupe-global.com/gulf-print-pack/",
       "region": "asia",
       "topics": [
         "packaging"
       ],
       "official": true,
       "enabled": true,
-      "reviewedAt": "2026-11-22",
-      "documentType": "floorplan-pdf",
+      "reviewedAt": "2026-12-09",
       "maxLinkedPages": 0
     },
     {
@@ -2444,6 +2444,135 @@
       "enabled": true,
       "official": true,
       "reviewedAt": "2026-11-26",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "非洲金融科技博览会",
+      "nameEn": "Africa Fintech Expo 2027",
+      "region": "africa",
+      "topics": [
+        "fintech",
+        "banking"
+      ],
+      "id": "source-dec09-africa-fintech",
+      "url": "https://africafintechexpo.com/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "开罗互联银行峰会（第35届）",
+      "nameEn": "35th Connected Banking Summit – Cairo",
+      "region": "africa",
+      "topics": [
+        "banking",
+        "fintech"
+      ],
+      "id": "source-dec09-cairo-banking",
+      "url": "https://connected-banking.com/summit/north-africa/index.php",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "墨西哥金融科技节",
+      "nameEn": "FinTech México Festival 2027",
+      "region": "north-america",
+      "topics": [
+        "fintech",
+        "banking"
+      ],
+      "id": "source-dec09-fintech-mexico",
+      "url": "https://www.fintechmexicofestival.com/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "日本金融科技周",
+      "nameEn": "Japan Fintech Week 2027",
+      "region": "asia",
+      "topics": [
+        "fintech"
+      ],
+      "id": "source-dec09-japan-fintech",
+      "url": "https://www.fsa.go.jp/policy/japanfintechweek/2027/index_en.html",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "巴西保险科技大会",
+      "nameEn": "Insurtech Brasil 2027",
+      "region": "south-america",
+      "topics": [
+        "fintech"
+      ],
+      "id": "source-dec09-insurtech-brasil",
+      "url": "https://www.insurtechbrasil.com/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "布鲁塞尔边境身份与未来旅行大会",
+      "nameEn": "ID@Borders and Future of Travel Conference 2027",
+      "region": "europe",
+      "topics": [
+        "identity"
+      ],
+      "id": "source-dec09-idborders",
+      "url": "https://www.biometricsinstitute.org/event/idborders-and-future-of-travel-conference-2027/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "杜塞尔多夫零售科技展",
+      "nameEn": "EuroCIS 2027",
+      "region": "europe",
+      "topics": [
+        "fintech"
+      ],
+      "id": "source-dec09-eurocis",
+      "url": "https://www.eurocis-tradefair.com/en/Visit/Preparation/Trade_fair_preparations/At_a_glance",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "伦敦零售科技展",
+      "nameEn": "Retail Technology Show 2027",
+      "region": "europe",
+      "topics": [
+        "fintech"
+      ],
+      "id": "source-dec09-retail-tech",
+      "url": "https://www.retailtechnologyshow.com/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
+      "maxLinkedPages": 0
+    },
+    {
+      "name": "纽约 NRF 零售展",
+      "nameEn": "NRF 2027: Retail’s Big Show",
+      "region": "north-america",
+      "topics": [
+        "fintech"
+      ],
+      "id": "source-dec09-nrf",
+      "url": "https://www.nrfbigshow.com/",
+      "enabled": true,
+      "official": true,
+      "reviewedAt": "2026-12-09",
       "maxLinkedPages": 0
     }
   ]

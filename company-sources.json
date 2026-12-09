@@ -300,6 +300,15 @@
       "editionAliases": [
         "World Border Security Congress"
       ]
+    },
+    {
+      "eventId": "dec09-nrf",
+      "url": "https://nrfbigshow.nrf.com/exhibitors",
+      "role": "exhibitor",
+      "editionAliases": [
+        "NRF",
+        "Retail’s Big Show"
+      ]
     }
   ]
 }
