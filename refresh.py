@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
 
+import collector
+import review_brief
+
 ROOT = Path(__file__).resolve().parent
 REGIONS = {
     "asia": ("亚洲", "Asia"), "europe": ("欧洲", "Europe"), "africa": ("非洲", "Africa"),
@@ -194,9 +197,29 @@ def inspect_run(run, config):
     start = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     if (run["state"] != "completed" or run["sourceCount"] != len(sources)
             or len(stats) != len(sources) or {s["id"] for s in stats} != sources.keys()
+            or any(s.get("url") and s["url"] != collector.safe_url(sources[s["id"]]["url"]) for s in stats)
             or any(abs((datetime.fromisoformat(s["checkedAt"].replace("Z", "+00:00")) - start).total_seconds()) > 86400 for s in stats)):
         raise ValueError("Crawl is incomplete or does not match the configured official sources")
     return sources, {s["id"]: s for s in stats}
+
+
+def apply_reviewed_links(events, sources, stats):
+    """Use a reviewed move only for the exact edition and the old URL on file."""
+    by_id = {e["id"]: e for e in events}
+    for sid, source in sources.items():
+        replacement = source.get("replacesUrl")
+        if not replacement:
+            continue
+        item = by_id.get(source.get("eventId"))
+        if not item or not source.get("reviewedAt") or item["nameEn"] != source.get("nameEn"):
+            raise ValueError("A reviewed URL change must identify one edition: " + sid)
+        status = stats[sid]
+        url = collector.safe_url(source["url"])
+        if (item["sourceUrl"] == replacement and status.get("url") == url
+                and status.get("status") in {"success", "partial", "manual_review"}
+                and status.get("httpStatus") == 200 and status.get("resolvedUrl") == url):
+            # Neither a redirect nor the URL change confirms dates or attendance.
+            item["sourceUrl"] = url
 
 
 def evaluate(c, source, places, stats):
@@ -208,8 +231,11 @@ def evaluate(c, source, places, stats):
         return None, "source_origin"
     if c.get("extractionMethod") not in STRUCTURED or not isinstance(c.get("evidence"), dict) or not c["evidence"]:
         return None, "weak_evidence"
-    if c.get("recurrenceNeedsReview"):
+    if (c.get("recurrenceNeedsReview") or "recurrenceNeedsReview" in c.get("missingFields", [])
+            or collector.recurring(c["evidence"])):
         return None, "recurring_schedule_unresolved"
+    if "ambiguousLocation" in c.get("missingFields", []):
+        return None, "ambiguous_location"
     if c["evidence"].get("superEvent") or re.search(r"/(?:sessions?|breakouts?|speakers?)/", urlsplit(c["sourceUrl"]).path, re.I):
         return None, "subevent_or_session"
     name = text_value(c.get("name"))
@@ -242,6 +268,7 @@ def evaluate(c, source, places, stats):
 def reconcile(catalog, config, run, candidates, today, until):
     sources, stats = inspect_run(run, config)
     events = [dict(e) for e in catalog]
+    apply_reviewed_links(events, sources, stats)
     catalog_ids = {e["id"] for e in catalog}
     if any(s.get("partOfEventId") and s["partOfEventId"] not in catalog_ids for s in sources.values()):
         raise ValueError("Configured co-located event references an unknown parent event")
@@ -282,9 +309,24 @@ def reconcile(catalog, config, run, candidates, today, until):
         if len(facts) != 1 or len(by_identity[ident]) > 1:
             record_batch("pending", "conflicting_or_ambiguous_edition")
             continue
-        c, item = batch[0]
         matches = by_identity[ident]
         old = matches[0] if matches else None
+        if old:
+            # Another publisher cannot corroborate a date change, take over a
+            # curated source URL, cancel an event, or reinstate it.
+            own, others = [], []
+            for pair in batch:
+                (own if host(pair[1]["sourceUrl"]) == host(old["sourceUrl"]) else others).append(pair)
+            for other, _ in others:
+                log(other, "pending", "different_publisher", old["id"])
+            if not own:
+                continue
+            batch = own
+        # Prefer a positive status and primary schedule regardless of input order.
+        batch.sort(key=lambda pair: (not pair[1]["eventStatus"],
+                                     pair[0]["extractionMethod"] != "organizer_schedule",
+                                     pair[1]["sourceUrl"], pair[0].get("id", "")))
+        c, item = batch[0]
         source = sources[c["sourceId"]]
         # Same title at another venue/date or a differently named record sharing a
         # detail page could be a rename or a co-located event. Keep the evidence.
@@ -302,9 +344,6 @@ def reconcile(catalog, config, run, candidates, today, until):
                                 for e in events)
         if not old and (conflict or other_titles or existing_neighbor):
             record_batch("pending", "possible_duplicate")
-            continue
-        if old and host(old["sourceUrl"]) not in {host(e["sourceUrl"]) for _, e in batch}:
-            record_batch("pending", "different_publisher")
             continue
         if not old and (not in_window(item, today, until) or SIDE_EVENT.search(item["nameEn"])):
             record_batch("skipped", "outside_window_or_session")
@@ -570,6 +609,19 @@ def stage_writes(items):
             tmp.unlink(missing_ok=True)
 
 
+def check_availability(sources):
+    """Distinguish a local network outage from isolated website failures."""
+    if not any(s["status"] in ("success", "manual_review", "partial") for s in sources):
+        raise ValueError("No official source was readable; preserving the last published release")
+    origins = defaultdict(list)
+    for source in sources:
+        origins[host(source.get("url")) or source["id"]].append(source)
+    offline = sum(all(s.get("failureKind") == "transport" for s in group) for group in origins.values())
+    if offline * 2 > len(origins):
+        raise ValueError(f"Transport failed for {offline}/{len(origins)} official hosts. "
+                         "Check connectivity and collect again before publishing.")
+
+
 def build(root, input_dir, today, dry_run=False):
     tree = source_tree(root)
     curated = json.loads(tree["data/verified-events.json"])
@@ -581,10 +633,22 @@ def build(root, input_dir, today, dry_run=False):
     validate_catalog(catalog)
     status = json.loads(tree["data/collection-status.json"])
     report = None
+    evidence, roster = {}, {}
     if input_dir:
         run = json.loads((input_dir / "collection-status.json").read_bytes())
-        candidates = json.loads((input_dir / "review-queue.json").read_bytes())["candidates"]
-        fingerprint = hashlib.sha256(compact([config, run, candidates]).encode()).hexdigest()
+        if not completion_stamp({"dataUpdatedAt": run.get("completedAt"), "lastRunAt": run["lastRunAt"]}):
+            raise ValueError("Incomplete collection: no completion timestamp")
+        queue = json.loads((input_dir / "review-queue.json").read_bytes())
+        if queue.get("updatedAt", run["lastRunAt"]) != run["lastRunAt"]:
+            raise ValueError("Review queue belongs to a different collection")
+        roster_file, evidence_file = root / "company-watchlist.json", input_dir / "company-evidence.json"
+        roster = json.loads(roster_file.read_bytes()) if roster_file.is_file() else {}
+        evidence = json.loads(evidence_file.read_bytes()) if roster and evidence_file.is_file() else {}
+        if roster.get("companies") and not isinstance(evidence.get("pages"), list):
+            raise ValueError("Company scan did not complete")
+        check_availability(run["sources"])
+        candidates = queue["candidates"]
+        fingerprint = hashlib.sha256(compact([config, run, candidates, evidence]).encode()).hexdigest()
         previous = input_dir / "publication-report.json"
         if previous.is_file() and status.get("lastRunAt") == run["lastRunAt"]:
             saved = json.loads(previous.read_bytes())
@@ -610,11 +674,14 @@ def build(root, input_dir, today, dry_run=False):
             status["runFingerprint"] = report["runFingerprint"] = fingerprint
     else:
         events = catalog
-    if input_dir and (input_dir / "company-evidence.json").is_file() and (root / "company-watchlist.json").is_file():
+    if input_dir and evidence:
         import company_capture
-        company_capture.apply_snapshot(
-            events, json.loads((root / "company-watchlist.json").read_bytes()),
-            json.loads((input_dir / "company-evidence.json").read_bytes()), run["lastRunAt"])
+        start = datetime.fromisoformat(run["lastRunAt"].replace("Z", "+00:00"))
+        expected = {e["id"] for e in events if in_window(e, start, until)}
+        missing = expected - {p["eventId"] for p in evidence["pages"]}
+        if roster.get("companies") and missing:
+            raise ValueError(f"Company scan is missing {len(missing)} editions")
+        company_capture.apply_snapshot(events, roster, evidence, run["lastRunAt"])
     for e in events:
         e["timeZone"] = event_zone(e)
     validate_catalog(events)
@@ -626,6 +693,11 @@ def build(root, input_dir, today, dry_run=False):
     if input_dir:
         status["activeCount"] = len(rows)
         report["activeCount"] = len(rows)
+        report.setdefault("peerChanges", review_brief.role_changes(catalog, rows))
+        original = {e["id"]: e["sourceUrl"] for e in catalog}
+        report.setdefault("linkChanges", [[e["id"], original[e["id"]], e["sourceUrl"]]
+                                           for e in rows if e["id"] in original and e["sourceUrl"] != original[e["id"]]])
+        digest = review_brief.brief(run, queue, report, evidence, until)
     updated_at = completion_stamp(status)
     tree["index.html"] = stamp_template(tree["index.html"], updated_at)
     meta.update(dataUpdatedAt=updated_at or None, checkedAt=catalog_day(today).isoformat(), note="按举办地归类，收录进行中和即将举行的展会。",
@@ -639,7 +711,7 @@ def build(root, input_dir, today, dry_run=False):
                  "data/company-labels.json": json_bytes(labels),
                  "data/bundle.js": make_bundle(meta, rows, tree["assets/world.svg"].decode(), status, labels)})
     # Include the same release implementation in the source download.
-    for name in ("collector.py", "refresh.py", "test_collector.py", "test_refresh.py", "company_capture.py", "test_company_capture.py", "company-sources.json", "README.md"):
+    for name in ("collector.py", "refresh.py", "review_brief.py", "test_pipeline.py", "test_collector.py", "test_refresh.py", "company_capture.py", "test_company_capture.py", "company-sources.json", "README.md"):
         if (root / name).is_file():
             tree[name] = (root / name).read_bytes()
     tree[".github/workflows/collect.yml"] = (root / ".github/workflows/collect.yml").read_bytes()
@@ -652,6 +724,7 @@ def build(root, input_dir, today, dry_run=False):
             writes.extend((root / "site" / name, tree[name]) for name in tree if name.startswith("data/"))
         if report is not None:
             writes.append((input_dir / "publication-report.json", json_bytes(report)))
+            writes.append((input_dir / "review-brief.json", (compact(digest) + "\n").encode()))
         stage_writes(writes)
     return {"asOf": str(catalog_day(today)), "catalog": len(events), "active": len(rows), "dryRun": dry_run,
             "decisions": report["counts"] if report else {}}

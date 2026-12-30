@@ -290,7 +290,7 @@
       "id": "source-v-fintech-islands-2027",
       "name": "加勒比金融科技群岛峰会",
       "nameEn": "FinTech Islands 2027",
-      "url": "https://www.fintechislands.com/",
+      "url": "https://fintechislands.com/",
       "region": "north-america",
       "topics": [
         "banking",
@@ -298,7 +298,9 @@
       ],
       "official": true,
       "enabled": true,
-      "reviewedAt": "2026-11-04"
+      "reviewedAt": "2026-12-30",
+      "eventId": "v-fintech-islands-2027",
+      "replacesUrl": "https://www.fintechislands.com/"
     },
     {
       "id": "source-v-pharmapack-europe-2027",
@@ -812,7 +814,7 @@
       "id": "source-v-token2049-dubai-2027",
       "name": "迪拜数字资产大会",
       "nameEn": "TOKEN2049 Dubai 2027",
-      "url": "https://www.token2049.com/dubai/announcement",
+      "url": "https://www.token2049.com/dubai",
       "region": "asia",
       "topics": [
         "digital-currency",
@@ -820,7 +822,9 @@
       ],
       "official": true,
       "enabled": true,
-      "reviewedAt": "2026-11-04"
+      "reviewedAt": "2026-12-30",
+      "eventId": "v-token2049-dubai-2027",
+      "replacesUrl": "https://www.token2049.com/dubai/announcement"
     },
     {
       "id": "source-v-gitex-africa-2027",
@@ -2384,11 +2388,13 @@
         "telecom"
       ],
       "id": "source-nov26-fiber-connect",
-      "url": "https://fiberconnect.fiberbroadband.org/",
+      "url": "https://fiberconnect.fiberinfrastructure.org/",
       "enabled": true,
       "official": true,
-      "reviewedAt": "2026-11-26",
-      "maxLinkedPages": 0
+      "reviewedAt": "2026-12-30",
+      "maxLinkedPages": 0,
+      "eventId": "nov26-fiber-connect",
+      "replacesUrl": "https://fiberconnect.fiberbroadband.org/"
     },
     {
       "name": "印尼国际印刷包装展暨标签纸盒展",

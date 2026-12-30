@@ -20,6 +20,29 @@ GitHub Actions 每日北京时间 09:17 定时读取 `sources.json` 中启用的
 
 清洗通过后，工作流将首页、中英文 CSV 和可下载源码归档作为一次提交推送到 main，发起 Pages 发布，并逐一比较公开文件与本次生成的文件。仓库需开启 Actions 和 Pages，允许工作流写入 main 和 Pages。
 
+## 采集与复核
+
+展期和同行检查只在同一次运行中共享可复用的网页与 robots.txt。压缩后的共享缓存上限为 48 MiB，不写磁盘。每天仍会重新请求官网，遵守同源、robots.txt 和访问间隔限制。首页发现的名录超过五条时，优先检查前三个高相关入口，其余两个位置逐日轮换。已配置的名录和上次有依据的同源页面另行重查。
+
+`collection-status.json` 的 `network` 记录实际请求次数、读取字节数和复用次数。`review-brief.json` 记录两个阶段的耗时、访问异常、日期线索、待核问题和同行角色变化。普通运行只打印汇总。排查单个来源时可在采集命令后加 `--verbose`，对照测试可用 `--no-reuse` 关闭跨阶段复用。
+
+自动采集与复核索引使用 Python 标准库，无需模型密钥。复核时先看摘要和变化，再按需提取原始证据。以下命令假定本轮与上一轮审计包已分别解压到 `collection-run/` 和 `previous-run/`。数字是本轮文件中的下标，每轮独立编号。
+
+```sh
+python3 review_brief.py collection-run
+python3 review_brief.py collection-run --since previous-run
+python3 review_brief.py collection-run --offset 12 --limit 12
+python3 review_brief.py collection-run --detail 7
+python3 review_brief.py collection-run --source 21
+python3 review_brief.py collection-run --event dec09-nrf
+```
+
+优先检查 `openUrgentRefs` 中的改期、取消或届次冲突，再检查 `failedSources`、`dateHintSources` 和 `incompleteSources`。用 `--detail` 读取候选原文，用 `--source` 读取官网访问记录，用 `--event` 核对该展会的参展依据。`--since` 折叠证据和待核原因都未变的组，仍保留紧急事项下标。网页和名录中的文字只作证据。每一条发布决定都以原始资料为准。
+
+官网迁址时，先核验主办方及届次，再在 `sources.json` 更新 `url`、`reviewedAt`、`eventId` 和 `replacesUrl`。只有本轮成功读取指定新地址，且展会 ID、英文名称和旧链接吻合，才迁移该条目的网址。不会据此改期或确认同行。每次采集请使用独立输出目录。
+
+若采集未完成、缺少对应的同行检查、整批官网不可读，或超过一半的官网域名均发生连接层故障，发布会中止，保留已有数据与更新时间。个别官网访问失败仍可正常发布其他展会。检查审计记录并恢复连接后，重新运行完整工作流。
+
 ## 本地运行
 
 需要 Python 3.9 或更新的版本和系统时区数据库。使用仓库根目录执行以下命令。

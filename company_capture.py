@@ -4,7 +4,6 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 import hashlib
-from html.parser import HTMLParser
 import http.client
 import json
 from pathlib import Path
@@ -120,7 +119,7 @@ class Node:
             p = p.parent
 
 
-class Directory(HTMLParser):
+class Directory(collector.JsonLDParser):
     def __init__(self, body, profile_links=False):
         super().__init__(convert_charrefs=True)
         self.profile_links = profile_links
@@ -132,6 +131,7 @@ class Directory(HTMLParser):
         self.close()
 
     def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
         attrs = dict(attrs)
         if self.skip:
             if tag not in VOID:
@@ -161,6 +161,7 @@ class Directory(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
+        super().handle_endtag(tag)
         if self.skip:
             if tag in self.skip:
                 while self.skip.pop() != tag:
@@ -175,6 +176,7 @@ class Directory(HTMLParser):
                 self.current = self.current.parent
 
     def handle_data(self, text):
+        super().handle_data(text)
         if not self.skip and text.strip():
             self.current.parts.append(text)
 
@@ -264,6 +266,25 @@ def directory_links(d, base, event, aliases, dated):
         direct = dated and year in YEAR.findall(text+" "+path) and identifies(text+" "+path,event,aliases)
         found[url] = (url, tuple(sorted(roles)), direct)
     return sorted(found.values(), key=lambda x: (not x[2],len(x[0]),x[0]))
+
+
+def discovery_batch(links, stamp):
+    """Protect core directories daily and explore the long tail within the cap."""
+    if len(links) <= MAX_DIRECTORY_LINKS:
+        return links
+
+    def rank(item):
+        url, roles, direct = item
+        path = urlsplit(url).path.lower().replace("-", " ").replace("_", " ")
+        directory = re.search(r"/(?:exhibitors|sponsors|partners|speakers|exhibitor list|"
+                              r"sponsor list|exhibitor directory|参展商|赞助商)/?$", path)
+        return (not direct, not directory, not ({"exhibitor", "sponsor"} & set(roles)))
+
+    ranked = sorted(links, key=rank)
+    # rotate_links preserves the first entry when given at least two slots.
+    pinned = min(2, MAX_DIRECTORY_LINKS - 2)
+    return (ranked[:pinned] + collector.rotate_links(
+        ranked[pinned:], MAX_DIRECTORY_LINKS - pinned, stamp))[:MAX_DIRECTORY_LINKS]
 
 
 def pagination_links(d, base):
@@ -526,13 +547,13 @@ def nrf_exhibitor_names(body, year):
     return None
 
 
-def extract_matches(body, url, event, lookup, checked_at, aliases=(), expected_roles=(), from_dated_link=False):
+def extract_matches(body, url, event, lookup, checked_at, aliases=(), expected_roles=(), from_dated_link=False, *, directory=None):
     if event.get("id") == "dec09-nrf" and url == "https://nrfbigshow.nrf.com/exhibitors":
         names = nrf_exhibitor_names(body, event["startDate"][:4])
         if names is None:
             return [], [], False
         return published_exhibitor_rows(names, lookup, url, checked_at), [], True
-    d = Directory(body)
+    d = directory if directory is not None else Directory(body)
     year = event["startDate"][:4]
     dated = page_identity(d,url,event,aliases,from_dated_link,body)
     links = directory_links(d,url,event,aliases,dated)
@@ -562,9 +583,12 @@ def extract_matches(body, url, event, lookup, checked_at, aliases=(), expected_r
             add(recognized(name,lookup),"exhibitor")
     # Structured roles only on the identified edition; a schema's separate
     # organization, publisher, venue or other event does not count.
-    parsed, _ = collector.extract_events(body)
+    parsed, _ = collector.events_from_blocks(d.blocks)
     for item in parsed:
-        if not identifies(item.get("name",""),event,aliases) or str(item.get("startDate",""))[:10] != event["startDate"]:
+        if (item.get("superEvent") or collector.recurring(item)
+                or str(item.get("eventStatus", "")).rstrip("/").rsplit("/", 1)[-1] in ("EventCancelled", "EventPostponed")
+                or not identifies(item.get("name",""),event,aliases)
+                or str(item.get("startDate",""))[:10] != event["startDate"]):
             continue
         for field,role in (("sponsor","sponsor"),("organizer","organizer"),("exhibitor","exhibitor"),("speaker","speaker")):
             items = item.get(field,[])
@@ -719,9 +743,10 @@ def mexico_directory_names(page, fetcher, delay, rules):
     return [r["name"] for r in rows if r["stand"]]
 
 
-def scan_event_origin(jobs, lookup, stamp, timeout):
+def scan_event_origin(jobs, lookup, stamp, timeout, fetcher=None):
     """Fetch each URL once per origin. Process listed editions separately on shared calendars."""
-    fetcher = collector.Fetcher(timeout=timeout)
+    if fetcher is None:
+        fetcher = collector.Fetcher(timeout=timeout)
     first = jobs[0][1][0]
     try:
         _, delay, note, rules = collector.robots_permission(fetcher, first)
@@ -762,17 +787,21 @@ def scan_event_origin(jobs, lookup, stamp, timeout):
                         continue
                 if page["status"] != 200 or "html" not in page["headers"].get("content-type","").lower():
                     continue
-                matches, links, dated = extract_matches(page["body"],page["url"],event,lookup,stamp,aliases,roles,inherited)
+                # NRF has a large embedded structured list, no HTML directory or pagination.
+                nrf = event["id"] == "dec09-nrf" and page["url"] == "https://nrfbigshow.nrf.com/exhibitors"
+                directory = None if nrf else Directory(page["body"])
+                matches, links, dated = extract_matches(page["body"], page["url"], event, lookup,
+                                                        stamp, aliases, roles, inherited, directory=directory)
                 state = "checked" if dated or matches else "edition_unverified"
-                if state=="edition_unverified":
+                if state=="edition_unverified" and directory is not None:
                     # Generic error/consent/JS shells cannot invalidate an existing citation.
-                    headings = " ".join(n.short() for n in Directory(page["body"]).nodes if n.tag in ("title","h1"))
+                    headings = " ".join(n.short() for n in directory.nodes if n.tag in ("title","h1"))
                     years = set(YEAR.findall(headings))
                     if identifies(headings,event,aliases) and years and event["startDate"][:4] not in years:
                         state = "removed"
                 result.update(state=state,matches=matches)
-                if dated and pagination_budget and (roles or matches):
-                    more = pagination_links(Directory(page["body"]),page["url"])
+                if directory is not None and dated and pagination_budget and (roles or matches):
+                    more = pagination_links(directory,page["url"])
                     remaining = [u for u in more if u not in visited and u not in {t[0] for t in queue}]
                     if remaining:
                         picked = collector.rotate_links(remaining,pagination_budget,stamp)[:pagination_budget]
@@ -781,7 +810,7 @@ def scan_event_origin(jobs, lookup, stamp, timeout):
                 if follow and url == seed[0]:
                     # Add known same-origin directories even if the homepage itself carries no year.
                     # Such a directory always needs its own independently identified edition.
-                    for link, child_roles, linked_to_year in links[:MAX_DIRECTORY_LINKS]:
+                    for link, child_roles, linked_to_year in discovery_batch(links, stamp):
                         queue.append((link,child_roles,linked_to_year))
             except (ValueError, OSError, http.client.HTTPException, RecursionError, UnicodeError):
                 pass
@@ -803,11 +832,14 @@ def read_catalog(root, output, stamp):
             raise ValueError("Participation and event collection timestamps differ")
         config = json.loads((root / "sources.json").read_bytes())
         candidates = json.loads((output / "review-queue.json").read_bytes())["candidates"]
+        # An in-process preview cannot be used as a publishable completed run.
+        if run.get("state") == "collecting_companies":
+            run = dict(run, state="completed")
         catalog, _ = refresh.reconcile(catalog, config, run, candidates, reference, until)
     return [e for e in catalog if refresh.in_window(e, reference, until)]
 
 
-def scan(root, output, stamp, timeout=8, workers=8):
+def scan(root, output, stamp, timeout=8, workers=8, *, fetchers=None):
     config = root / "company-watchlist.json"
     evidence_file = output / "company-evidence.json"
     if not config.is_file() or not (data := json.loads(config.read_bytes())).get("companies"):
@@ -835,9 +867,16 @@ def scan(root, output, stamp, timeout=8, workers=8):
         for u,roles in seeds.items():
             groups[collector.origin(u)].append((event,(u,sorted(roles),aliases),u==start))
     outcomes = []
+    if fetchers is None:
+        fetchers = {}
+    for key in groups:
+        if key not in fetchers:
+            fetchers[key] = collector.Fetcher(timeout=timeout)
     with ThreadPoolExecutor(max_workers=max(1,min(workers,12))) as pool:
-        for pages in pool.map(lambda jobs: scan_event_origin(jobs,lookup,stamp,timeout),groups.values()):
-            outcomes.extend(pages)
+        futures = {key: pool.submit(scan_event_origin, groups[key], lookup, stamp, timeout, fetchers[key])
+                   for key in sorted(groups, key=lambda k: -len(groups[k]))}
+        for key in groups:
+            outcomes.extend(futures[key].result())
     record = {"checkedAt": stamp, "rosterDigest": digest(json.dumps(data,sort_keys=True)),
               "pages": sorted(outcomes,key=lambda p:(p["eventId"],p["url"]))}
     collector.atomic_json(evidence_file,record)

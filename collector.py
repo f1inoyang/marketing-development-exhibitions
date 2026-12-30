@@ -6,7 +6,7 @@ Python 3.9+, standard library only. Published events.json is never modified.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from collections import defaultdict
+from collections import Counter, defaultdict
 import datetime as dt
 import hashlib
 import html
@@ -20,6 +20,8 @@ import socket
 import ssl
 import sys
 import time
+import threading
+import zlib
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -108,11 +110,52 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError("Unable to connect to the verified public host") from last_error
 
 
+class RunCache:
+    """Bounded, in-memory reuse between event and directory scans of ONE run.
+
+    Only direct responses are cached. Redirects still traverse the same-origin
+    and robots checks on *every* hop. Never persist bodies or cache errors.
+    """
+    def __init__(self, limit=48 * 1024 * 1024):
+        self.limit = limit
+        self.entries = {}
+        self.used = 0
+        self.lock = threading.Lock()
+
+    def read(self, url):
+        with self.lock:
+            item = self.entries.get(url)
+        if item is None:
+            return None
+        code, media, packed = item
+        return {"url": url, "status": code, "headers": {"content-type": media},
+                "body": zlib.decompress(packed).decode("utf-8")}
+
+    def store(self, page):
+        headers = page["headers"]
+        url, code = page["url"], page["status"]
+        media = headers.get("content-type", "")
+        robots = urlsplit(url).path == "/robots.txt"
+        if (not robots and (code != 200 or "html" not in media.lower())
+                or robots and code not in (200, 404, 410)
+                or "pdf" in page or headers.get("vary", "").strip() == "*"
+                or re.search(r"\b(?:no-store|no-cache|private)\b", headers.get("cache-control", ""), re.I)):
+            return
+        packed = zlib.compress(page["body"].encode("utf-8"), 1)
+        with self.lock:
+            if url not in self.entries and self.used + len(packed) <= self.limit:
+                self.entries[url] = (code, media, packed)
+                self.used += len(packed)
+
+
 class Fetcher:
-    def __init__(self, timeout=15, delay=2):
+    def __init__(self, timeout=15, delay=2, cache=None):
         self.timeout = timeout
         self.delay = max(2, delay)
         self.last_request = {}
+        self.cache = cache
+        self.metrics = Counter()
+        self.context = None
 
     def get(self, url, delay=None, robots=None):
         initial_origin = origin(safe_url(url))
@@ -125,20 +168,28 @@ class Fetcher:
             if robots is not None and not robots.can_fetch(USER_AGENT, url):
                 raise ValueError("Redirect destination is disallowed by robots.txt")
             parsed = urlsplit(url)
+            if self.cache is not None:
+                hit = self.cache.read(url)
+                if hit is not None:
+                    self.metrics["robotsReused" if parsed.path == "/robots.txt" else "pagesReused"] += 1
+                    return hit
             wait = max(self.delay, delay or 0) - (
                 time.monotonic() - self.last_request.get(initial_origin, 0)
             )
             if wait > 0:
                 time.sleep(wait)
+            if self.context is None:
+                self.context = ssl.create_default_context()
             connection = PinnedHTTPSConnection(
                 parsed.hostname,
                 443,
                 timeout=self.timeout,
-                context=ssl.create_default_context(),
+                context=self.context,
             )
             self.last_request[initial_origin] = time.monotonic()
             try:
                 path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+                self.metrics["requestAttempts"] += 1
                 connection.request(
                     "GET",
                     path,
@@ -160,6 +211,7 @@ class Fetcher:
                 large_directory = parsed.hostname == "nrfbigshow.nrf.com" and parsed.path == "/exhibitors"
                 limit = 4 * 1024 * 1024 if parsed.hostname == "www.qubevents.com" or large_directory else MAX_BYTES
                 body = response.read(limit + 1)
+                self.metrics["bytesRead"] += len(body)
                 if len(body) > limit:
                     raise ValueError(f"Response exceeds the {limit // (1024 * 1024)} MiB collection limit")
                 if headers.get("content-type", "").split(";")[0].strip().lower() == "application/pdf":
@@ -172,20 +224,23 @@ class Fetcher:
                     text = body.decode(charset, errors="replace")
                 except LookupError:
                     text = body.decode("utf-8", errors="replace")
-                return {
+                page = {
                     "status": response.status,
                     "headers": headers,
                     "body": text,
                     "url": url,
                 }
+                if self.cache is not None:
+                    self.cache.store(page)
+                return page
             finally:
                 connection.close()
         raise ValueError("Too many redirects")
 
 
 class JsonLDParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=False)
+    def __init__(self, *, convert_charrefs=False):
+        super().__init__(convert_charrefs=convert_charrefs)
         self.blocks = []
         self.collect = False
         self.parts = []
@@ -283,8 +338,13 @@ def event_objects(value):
 def extract_events(document):
     parser = JsonLDParser()
     parser.feed(document)
+    return events_from_blocks(parser.blocks)
+
+
+def events_from_blocks(scripts):
+    """Resolve linked JSON-LD objects collected during an existing HTML pass."""
     blocks, failures = [], 0
-    for block in parser.blocks:
+    for block in scripts:
         try:
             blocks.append(json.loads(block))
         except (ValueError, TypeError, RecursionError):
@@ -295,7 +355,7 @@ def extract_events(document):
         return [], failures + 1
 
 
-class CalendarLinks(HTMLParser):
+class CalendarLinks(JsonLDParser):
     """Collect navigation links and short visible date passages from an official page."""
 
     void = {
@@ -316,7 +376,7 @@ class CalendarLinks(HTMLParser):
     }
 
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.links = []
         self.anchor = None
         self.ignored = 0
@@ -326,6 +386,7 @@ class CalendarLinks(HTMLParser):
         self.stack = []
 
     def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
         attrs = dict(attrs)
         if tag in {"script", "style", "noscript"}:
             self.ignored += 1
@@ -363,6 +424,7 @@ class CalendarLinks(HTMLParser):
             self.scopes.pop()
 
     def handle_endtag(self, tag):
+        super().handle_endtag(tag)
         if self.ignored:
             if tag in {"script", "style", "noscript"}:
                 self.ignored -= 1
@@ -384,6 +446,7 @@ class CalendarLinks(HTMLParser):
                 break
 
     def handle_data(self, data):
+        super().handle_data(data)
         if self.ignored or not data.strip():
             return
         data = " ".join(data.split())
@@ -443,7 +506,7 @@ def extract_ical(document):
                 "eventStatus": event.get("STATUS", ""),
                 "description": event.get("DESCRIPTION", ""),
             }
-            if event.get("RRULE") or event.get("RECURRENCE-ID"):
+            if any(event.get(k) for k in ("RRULE", "RECURRENCE-ID", "RDATE", "EXDATE")):
                 record["recurrence"] = True
             records.append(record)
             event = None
@@ -702,9 +765,9 @@ def page_records(result, source, checked_at):
     else:
         if "<" not in body[:1024]:
             return [], [], [], 0, []
-        structured, failures = extract_events(body)
         parser = CalendarLinks()
         parser.feed(body)
+        structured, failures = events_from_blocks(parser.blocks)
         raw = [(e, "jsonld") for e in structured] + [
             (e, "microdata") for e in parser.microdata
         ]
@@ -764,10 +827,25 @@ def iso_date(value):
         return ""
 
 
+def recurring(event):
+    """A single Schedule can simply restate the opening time."""
+    schedules = event.get("eventSchedule") or []
+    if not isinstance(schedules, list):
+        schedules = [schedules]
+    return bool(event.get("recurrence") or len(schedules) > 1 or any(
+        isinstance(item, dict) and any(item.get(k) for k in
+           ("repeatFrequency", "repeatCount", "byDay", "byMonth", "byMonthDay", "exceptDate"))
+        for item in schedules))
+
+
 def normalize_event(event, source, fetched_url, checked_at, kind="jsonld"):
     location = event.get("location", {})
-    if isinstance(location, list):
-        location = location[0] if location else {}
+    # A hybrid listing may put the online link before the physical venue.
+    # Multiple physical venues require review rather than choosing by array order.
+    locations = location if isinstance(location, list) else [location]
+    physical = [loc for loc in locations if loc and not (
+        isinstance(loc, dict) and "VirtualLocation" in str(loc.get("@type", "")))]
+    location = physical[0] if len(physical) == 1 else {}
     location = location if isinstance(location, dict) else {"name": location}
     address = location.get("address", {})
     address = address if isinstance(address, dict) else {}
@@ -805,9 +883,12 @@ def normalize_event(event, source, fetched_url, checked_at, kind="jsonld"):
         and record["endDate"] < record["startDate"]
     ):
         record["missingFields"].append("invalidDateRange")
+    if len(physical) > 1:
+        record["missingFields"].append("ambiguousLocation")
     if event.get("superEvent"):
         record["missingFields"].append("partOfLargerEvent")
-    if event.get("recurrence"):
+    if recurring(event):
+        record["recurrenceNeedsReview"] = True
         record["missingFields"].append("recurrenceNeedsReview")
     evidence = {
         key: event[key]
@@ -821,10 +902,13 @@ def normalize_event(event, source, fetched_url, checked_at, kind="jsonld"):
             "eventStatus",
             "sourcePassage",
             "superEvent",
+            "recurrence",
         )
         if key in event
     }
     record["evidence"] = evidence
+    if recurring(event) and "eventSchedule" in event:
+        evidence["eventSchedule"] = event["eventSchedule"]
     content_hash = hashlib.sha256(
         json.dumps(record, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
@@ -1006,6 +1090,8 @@ def collect_source(source, fetcher, checked_at):
         RecursionError,
     ) as exc:
         status.update({"status": "error", "message": plain(str(exc), 300)})
+        if isinstance(exc, (OSError, http.client.HTTPException)):
+            status["failureKind"] = "transport"
         return status, []
 
 
@@ -1051,16 +1137,29 @@ def atomic_json(path, data):
     temporary.replace(path)
 
 
+def network_totals(fetchers, cache):
+    counters = Counter()
+    for fetcher in fetchers.values():
+        counters.update(fetcher.metrics)
+    return dict(counters, cacheBytes=cache.used if cache else 0)
+
+
 def main():
-    root = Path(__file__).resolve().parent.parent
+    root = Path(__file__).resolve().parent
+    config = root / "sources.json"
+    if not config.is_file():
+        config = root / "data" / "sources.json"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=root / "data/sources.json")
-    parser.add_argument("--output-dir", type=Path, default=root / "data")
+    parser.add_argument("--config", type=Path, default=config)
+    parser.add_argument("--output-dir", type=Path, default=root / "collection-run")
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate configuration only; no network access or output writes",
     )
+    parser.add_argument("--verbose", action="store_true", help="Print individual source statuses")
+    parser.add_argument("--no-reuse", action="store_true",
+                        help="Disable response reuse for this run (diagnostics)")
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument(
         "--workers",
@@ -1091,19 +1190,29 @@ def main():
     for source in sources:
         groups[origin(source["url"])].append(source)
 
+    # Each origin has one sequential owner per phase. A phase barrier precedes
+    # the directory scan, so its crawl-delay clock can safely be carried over.
+    cache = None if args.no_reuse else RunCache()
+    timeout = max(3, min(args.timeout, 60))
+    fetchers = {key: Fetcher(timeout=timeout, cache=cache) for key in groups}
+
     def scan_origin(group):
-        fetcher = Fetcher(timeout=max(3, min(args.timeout, 60)))
+        fetcher = fetchers[origin(group[0]["url"])]
         group_results = []
         for source in group:
             status, found = collect_source(source, fetcher, checked_at)
-            print(source["id"] + ": " + status["status"], flush=True)
+            if args.verbose:
+                print(source["id"] + ": " + status["status"], flush=True)
             group_results.append((status, found))
         return group_results
 
     statuses, candidates = [], []
     with ThreadPoolExecutor(max_workers=max(1, min(args.workers, 12))) as pool:
-        for result in pool.map(scan_origin, groups.values()):
-            for status, found in result:
+        # Start large origin queues early without changing evidence order.
+        futures = {key: pool.submit(scan_origin, groups[key])
+                   for key in sorted(groups, key=lambda k: -len(groups[k]))}
+        for key in groups:
+            for status, found in futures[key].result():
                 statuses.append(status)
                 candidates.extend(found)
     queue_path = args.output_dir / "review-queue.json"
@@ -1125,7 +1234,7 @@ def main():
     status_path = args.output_dir / "collection-status.json"
     status = {
         "mode": "source_monitoring",
-        "state": "completed" if sources else "not_configured",
+        "state": "collecting_companies" if sources else "not_configured",
         "lastRunAt": checked_at,
         "scheduled": False,
         "scheduleNote": "此文件仅证明一次脚本执行；定时任务是否启用须在 GitHub Actions 核实。",
@@ -1136,13 +1245,27 @@ def main():
         ),
         "sources": statuses,
     }
+    status["eventPhaseEndedAt"] = timestamp()
+    if statuses and all(s.get("failureKind") == "transport" for s in statuses):
+        # There is no publishable event scan. Avoid repeating the same outage
+        # for the participant phase, and never mark the run complete.
+        status.update(state="transport_failure", network=network_totals(fetchers, cache))
+        atomic_json(status_path, status)
+        print(json.dumps({"state": status["state"], "sources": len(statuses),
+                          "network": status["network"]}), file=sys.stderr)
+        return 1
     atomic_json(status_path, status)
     # Role rosters use the same edition time and origin/robots rules.
     import company_capture
     company_capture.scan(args.config.resolve().parent, args.output_dir, checked_at,
-                         timeout=max(3, min(args.timeout, 60)), workers=args.workers)
+                         timeout=timeout, workers=args.workers, fetchers=fetchers)
+    status["network"] = network_totals(fetchers, cache)
+    status["state"] = "completed" if sources else "not_configured"
     status["completedAt"] = timestamp()
     atomic_json(status_path, status)
+    print(json.dumps({"completedAt": status["completedAt"], "sources": len(sources),
+                      "outcomes": Counter(item["status"] for item in statuses),
+                      "network": status["network"]}, sort_keys=True))
     return 0
 
 
